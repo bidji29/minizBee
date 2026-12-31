@@ -189,6 +189,28 @@ extern "C"
 #if TINFL_USE_64BIT_BITBUF
 #define TINFL_FAST_IN_BYTES 12
 #define TINFL_FAST_MATCH_BREAK goto fast_match
+
+/* The loop that copies its matches itself runs while the output has room for two literals and the longest match. */
+#define TINFL_FAST_OUT_BYTES (2 + 258)
+
+/* Decodes one symbol from a bit buffer that holds its whole code. */
+#define TINFL_FAST_DECODE(sym, code_len, pLookUp, pTree)                  \
+    do                                                                    \
+    {                                                                     \
+        if ((sym = pLookUp[bit_buf & (TINFL_FAST_LOOKUP_SIZE - 1)]) >= 0) \
+            code_len = sym >> 9;                                          \
+        else                                                              \
+        {                                                                 \
+            code_len = TINFL_FAST_LOOKUP_BITS;                            \
+            do                                                            \
+            {                                                             \
+                sym = pTree[~sym + ((bit_buf >> code_len++) & 1)];        \
+            } while (sym < 0);                                            \
+        }                                                                 \
+        bit_buf >>= code_len;                                             \
+        num_bits -= code_len;                                             \
+    }                                                                     \
+    MZ_MACRO_END
 #else
 #define TINFL_FAST_IN_BYTES 4
 #define TINFL_FAST_MATCH_BREAK break
@@ -520,6 +542,141 @@ extern "C"
                     mz_uint8 *pSrc;
                     ptrdiff_t src_gap; /* pOut_buf_cur - pSrc when the copy of a match starts */
                     size_t room; /* bytes from the higher of destination and source to the end of the buffer */
+#if TINFL_USE_64BIT_BITBUF
+                    /* While the output has room for two literals and the longest match (258 bytes), a match whose
+                       source lies before its destination in the buffer is copied here, with no test of the room
+                       left. Everything else is left to the code below, as it was: the last bytes of the input and
+                       of the output, a source that wraps around, an invalid distance. Literals and matches are
+                       decoded as below (see fast_match for the bits left above num_bits). */
+                    while (((pIn_buf_end - pIn_buf_cur) >= TINFL_FAST_IN_BYTES) && ((pOut_buf_end - pOut_buf_cur) >= TINFL_FAST_OUT_BYTES))
+                    {
+                        int sym2;
+                        mz_uint code_len;
+                        if (num_bits < 30)
+                        {
+                            bit_buf |= (((tinfl_bit_buf_t)MZ_READ_LE32(pIn_buf_cur)) << num_bits);
+                            pIn_buf_cur += 4;
+                            num_bits += 32;
+                        }
+                        TINFL_FAST_DECODE(sym2, code_len, r->m_look_up[0], r->m_tree_0);
+                        counter = sym2;
+                        if (code_len == 0)
+                        {
+                            TINFL_CR_RETURN_FOREVER(56, TINFL_STATUS_FAILED);
+                        }
+                        if (!(counter & 256))
+                        {
+                            TINFL_FAST_DECODE(sym2, code_len, r->m_look_up[0], r->m_tree_0);
+                            if (code_len == 0)
+                            {
+                                TINFL_CR_RETURN_FOREVER(57, TINFL_STATUS_FAILED);
+                            }
+                            pOut_buf_cur[0] = (mz_uint8)counter;
+                            if (!(sym2 & 256))
+                            {
+                                pOut_buf_cur[1] = (mz_uint8)sym2;
+                                pOut_buf_cur += 2;
+                                continue;
+                            }
+                            pOut_buf_cur++;
+                            counter = sym2;
+                        }
+                        if ((counter &= 511) == 256)
+                        {
+                            bit_buf &= ~(~(tinfl_bit_buf_t)0 << num_bits);
+                            goto block_done;
+                        }
+                        bit_buf |= (((tinfl_bit_buf_t)MZ_READ_LE64(pIn_buf_cur)) << num_bits);
+                        pIn_buf_cur += (63 - num_bits) >> 3;
+                        num_bits |= 56;
+                        num_extra = s_fast.m_length_extra[counter - 257];
+                        counter = s_fast.m_length_base[counter - 257] + ((mz_uint32)bit_buf & s_fast.m_mask[num_extra]);
+                        bit_buf >>= num_extra;
+                        num_bits -= num_extra;
+                        TINFL_FAST_DECODE(sym2, code_len, r->m_look_up[1], r->m_tree_1);
+                        sym2 &= 511;
+                        num_extra = s_fast.m_dist_extra[sym2];
+                        dist = s_fast.m_dist_base[sym2] + ((mz_uint32)bit_buf & s_fast.m_mask[num_extra]);
+                        bit_buf >>= num_extra;
+                        num_bits -= num_extra;
+
+                        if (((size_t)dist - 1) >= (size_t)(pOut_buf_cur - pOut_buf_start))
+                            goto match_decoded;
+                        pSrc = pOut_buf_cur - dist;
+                        if (dist >= 16)
+                        {
+                            mz_uint64 v[2];
+                            if (counter <= 16)
+                            {
+                                /* 16 bytes whatever the length, then the bytes that followed the match are put back
+                                   (a circular buffer still holds there the oldest bytes of its window): no branch
+                                   on the length, which is mispredicted often. */
+                                mz_uint64 after[2];
+                                memcpy(after, pOut_buf_cur + counter, 16);
+                                memcpy(v, pSrc, 16);
+                                memcpy(pOut_buf_cur, v, 16);
+                                pOut_buf_cur += counter;
+                                memcpy(pOut_buf_cur, after, 16);
+                                continue;
+                            }
+                            {
+                                /* 17 to 258 bytes: by 16, never past the end; the last 16 may cover some of the
+                                   previous ones and write the same bytes again. */
+                                mz_uint8 *const pLast = pOut_buf_cur + counter - 16;
+                                do
+                                {
+                                    memcpy(v, pSrc, 16);
+                                    memcpy(pOut_buf_cur, v, 16);
+                                    pSrc += 16;
+                                    pOut_buf_cur += 16;
+                                } while (pOut_buf_cur < pLast);
+                                memcpy(v, pLast - dist, 16);
+                                memcpy(pLast, v, 16);
+                                pOut_buf_cur = pLast + 16;
+                                continue;
+                            }
+                        }
+                        if (dist >= 8)
+                        {
+                            /* As above, by 8. */
+                            mz_uint64 v, after;
+                            if (counter <= 8)
+                            {
+                                memcpy(&after, pOut_buf_cur + counter, 8);
+                                memcpy(&v, pSrc, 8);
+                                memcpy(pOut_buf_cur, &v, 8);
+                                pOut_buf_cur += counter;
+                                memcpy(pOut_buf_cur, &after, 8);
+                            }
+                            else
+                            {
+                                mz_uint8 *const pLast = pOut_buf_cur + counter - 8;
+                                do
+                                {
+                                    memcpy(&v, pSrc, 8);
+                                    memcpy(pOut_buf_cur, &v, 8);
+                                    pSrc += 8;
+                                    pOut_buf_cur += 8;
+                                } while (pOut_buf_cur < pLast);
+                                memcpy(&v, pLast - dist, 8);
+                                memcpy(pLast, &v, 8);
+                                pOut_buf_cur = pLast + 8;
+                            }
+                            continue;
+                        }
+#if MINIZ_LITTLE_ENDIAN
+                        if (counter > 3)
+                        {
+                            tinfl_copy_overlap(pOut_buf_cur, dist, counter);
+                            pOut_buf_cur += counter;
+                            continue;
+                        }
+#endif /* MINIZ_LITTLE_ENDIAN */
+                        /* counter may be 0 here: the length symbols 286 and 287 have a base of 0. */
+                        for (; counter; counter--)
+                            *pOut_buf_cur++ = *pSrc++;
+                    }
+#endif /* TINFL_USE_64BIT_BITBUF */
                     for (;;)
                     {
                         if (((pIn_buf_end - pIn_buf_cur) < TINFL_FAST_IN_BYTES) || ((pOut_buf_end - pOut_buf_cur) < 2))
@@ -690,6 +847,7 @@ extern "C"
                         bit_buf >>= num_extra;
                         num_bits -= num_extra;
                     }
+                match_decoded:
 #endif /* TINFL_USE_64BIT_BITBUF */
 
                     dist_from_out_buf_start = pOut_buf_cur - pOut_buf_start;
@@ -818,6 +976,9 @@ extern "C"
                         pOut_buf_cur += counter;
                     }
                 }
+#if TINFL_USE_64BIT_BITBUF
+            block_done:;
+#endif
             }
         } while (!(r->m_final & 1));
 
