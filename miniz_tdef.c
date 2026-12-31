@@ -967,6 +967,11 @@ static mz_bool tdefl_compress_lz_codes(tdefl_compressor *d)
         return d->m_output_flush_remaining;
     }
 
+/* Task miniz-0059: what the caller of tdefl_find_match knows of both budgets of d->m_max_probes. */
+#define TDEFL_BUDGET_ANY 0
+#define TDEFL_BUDGET_LONG 1
+#define TDEFL_BUDGET_SHORT 2
+
 #if MINIZ_USE_UNALIGNED_LOADS_AND_STORES
 #ifdef MINIZ_UNALIGNED_USE_MEMCPY
     static mz_uint16 TDEFL_READ_UNALIGNED_WORD(const mz_uint8 *p)
@@ -985,14 +990,14 @@ static mz_bool tdefl_compress_lz_codes(tdefl_compressor *d)
 #define TDEFL_READ_UNALIGNED_WORD(p) *(const mz_uint16 *)(p)
 #define TDEFL_READ_UNALIGNED_WORD2(p) *(const mz_uint16 *)(p)
 #endif /* MINIZ_UNALIGNED_USE_MEMCPY */
-    static MZ_FORCEINLINE void tdefl_find_match(tdefl_compressor *d, mz_uint lookahead_pos, mz_uint max_dist, mz_uint max_match_len, mz_uint *pMatch_dist, mz_uint *pMatch_len, const mz_uint long_budget)
+    static MZ_FORCEINLINE void tdefl_find_match(tdefl_compressor *d, mz_uint lookahead_pos, mz_uint max_dist, mz_uint max_match_len, mz_uint *pMatch_dist, mz_uint *pMatch_len, const mz_uint budget)
     {
         mz_uint dist, pos = lookahead_pos & TDEFL_LZ_DICT_SIZE_MASK, match_len = *pMatch_len, probe_pos = pos, next_probe_pos, probe_len;
         mz_uint num_probes_left = d->m_max_probes[match_len >= 32];
         const mz_uint16 *s = (const mz_uint16 *)(d->m_dict + pos), *p, *q;
         mz_uint16 c01 = TDEFL_READ_UNALIGNED_WORD(&d->m_dict[pos + match_len - 1]), s01 = TDEFL_READ_UNALIGNED_WORD2(s);
         MZ_ASSERT(max_match_len <= TDEFL_MAX_MATCH_LEN);
-        (void)long_budget;
+        (void)budget;
         if (max_match_len <= match_len)
             return;
         for (;;)
@@ -1519,9 +1524,10 @@ static TDEFL_NOINLINE mz_uint tdefl_find_match_first(const tdefl_compressor *d, 
 #undef TDEFL_UNLIKELY
 }
 
-/* Task miniz-0045: long_budget is nonzero only where both budgets of d->m_max_probes are known to be 3 or more
-   (see tdefl_compress_normal): the test of the budget is then known to be true, and is left out. */
-static MZ_FORCEINLINE void tdefl_find_match(tdefl_compressor *d, mz_uint lookahead_pos, mz_uint max_dist, mz_uint max_match_len, mz_uint *pMatch_dist, mz_uint *pMatch_len, const mz_uint long_budget)
+/* Tasks miniz-0045 and miniz-0059: budget says what tdefl_compress_normal knows of both budgets of
+   d->m_max_probes: TDEFL_BUDGET_LONG (3 or more), TDEFL_BUDGET_SHORT (1 or 2), or TDEFL_BUDGET_ANY. The outcome of
+   the test of the budget is known in the first two, and the test is left out. */
+static MZ_FORCEINLINE void tdefl_find_match(tdefl_compressor *d, mz_uint lookahead_pos, mz_uint max_dist, mz_uint max_match_len, mz_uint *pMatch_dist, mz_uint *pMatch_len, const mz_uint budget)
 {
     mz_uint dist, pos, match_len = *pMatch_len, probe_pos, next_probe_pos, probe_len;
     mz_uint num_probes_left;
@@ -1539,7 +1545,7 @@ static MZ_FORCEINLINE void tdefl_find_match(tdefl_compressor *d, mz_uint lookahe
        fait au plus trois sondes et au plus une comparaison, après laquelle le budget est épuisé. Mêmes
        sondes, dans le même ordre, et même comparaison, écrites en ligne droite : la mise en place de
        la recherche générale (tdefl_find_match_long) n'est payée que par les budgets plus grands. */
-    if ((long_budget) || ((num_probes_left - 1U) > 1U))
+    if ((budget == TDEFL_BUDGET_LONG) || ((budget == TDEFL_BUDGET_ANY) && ((num_probes_left - 1U) > 1U)))
     {
         mz_uint found;
 #if defined(__GNUC__) || defined(__clang__)
@@ -1882,8 +1888,11 @@ candidat_court:
 #define TDEFL_LZ_FLUSH_MIN_CODE_BYTES MZ_MIN(TDEFL_LZ_CODE_BUF_SIZE - 7, ((31 * 1024 + 1) * 128 + 114) / 115)
 
     /* Task miniz-0045: the body of tdefl_compress_normal, with d->m_flags and d->m_greedy_parsing as parameters;
-       tdefl_compress_normal below calls it in two places, see there. */
-    static MZ_FORCEINLINE mz_bool tdefl_compress_normal_body(tdefl_compressor *d, const mz_uint flags, const mz_uint greedy_parsing, const mz_uint long_budget)
+       tdefl_compress_normal below calls it in three places, see there.
+       Task miniz-0059: never_held is nonzero only for greedy parsing with none of the flags that the loop reads: no
+       match is then ever held from one position to the next (only lazy parsing holds one), so that the held match is
+       neither read from d nor written back: it stays as tdefl_init left it. */
+    static MZ_FORCEINLINE mz_bool tdefl_compress_normal_body(tdefl_compressor *d, const mz_uint flags, const mz_uint greedy_parsing, const mz_uint budget, const mz_uint never_held)
     {
         const mz_uint8 *pSrc = d->m_pSrc;
         size_t src_buf_left = d->m_src_buf_left;
@@ -1913,7 +1922,8 @@ candidat_court:
            at its position) lives in local variables, read from d once here and written back into d before
            tdefl_flush_block and where the function returns. Kept in d, each was read again after every store into
            d->m_dict, d->m_lz_code_buf or d->m_huff_count, which may alias d. */
-        mz_uint saved_match_len = d->m_saved_match_len, saved_match_dist = d->m_saved_match_dist, saved_lit = d->m_saved_lit;
+        mz_uint saved_match_len = never_held ? 0 : d->m_saved_match_len, saved_match_dist = never_held ? 0 : d->m_saved_match_dist, saved_lit = never_held ? 0 : d->m_saved_lit;
+        MZ_ASSERT((!never_held) || ((greedy_parsing) && (!d->m_saved_match_len)));
         lz.m_pLZ_code_buf = d->m_pLZ_code_buf;
         lz.m_pLZ_flags = d->m_pLZ_flags;
         lz.m_num_flags_left = d->m_num_flags_left;
@@ -2040,7 +2050,7 @@ candidat_court:
             }
             else
             {
-                tdefl_find_match(d, lookahead_pos, dict_size, lookahead_size, &cur_match_dist, &cur_match_len, long_budget);
+                tdefl_find_match(d, lookahead_pos, dict_size, lookahead_size, &cur_match_dist, &cur_match_len, budget);
             }
             /* Task miniz-0045: a match was found exactly when cur_match_dist is nonzero (tdefl_find_match and the RLE
                search set both, or neither). Without one, cur_match_len is still its first value (the held match's
@@ -2112,9 +2122,12 @@ candidat_court:
                 d->m_pLZ_code_buf = lz.m_pLZ_code_buf;
                 d->m_pLZ_flags = lz.m_pLZ_flags;
                 d->m_num_flags_left = lz.m_num_flags_left;
-                d->m_saved_match_len = saved_match_len;
-                d->m_saved_match_dist = saved_match_dist;
-                d->m_saved_lit = saved_lit;
+                if (!never_held)
+                {
+                    d->m_saved_match_len = saved_match_len;
+                    d->m_saved_match_dist = saved_match_dist;
+                    d->m_saved_lit = saved_lit;
+                }
                 if ((n = tdefl_flush_block(d, 0)) != 0)
                     return (n < 0) ? MZ_FALSE : MZ_TRUE;
                 lz.m_pLZ_code_buf = d->m_pLZ_code_buf;
@@ -2131,9 +2144,12 @@ candidat_court:
         d->m_num_flags_left = lz.m_num_flags_left;
         d->m_pSrc = pSrc;
         d->m_src_buf_left = src_buf_left;
-        d->m_saved_match_len = saved_match_len;
-        d->m_saved_match_dist = saved_match_dist;
-        d->m_saved_lit = saved_lit;
+        if (!never_held)
+        {
+            d->m_saved_match_len = saved_match_len;
+            d->m_saved_match_dist = saved_match_dist;
+            d->m_saved_lit = saved_lit;
+        }
         return MZ_TRUE;
     }
 
@@ -2142,14 +2158,19 @@ candidat_court:
        levels 4 to 9 of mz_deflate), every one of those tests is false, and the body is compiled with flags 0 and
        greedy_parsing 0: the tests disappear from the choice made at each position, and the values they read no
        longer take registers in the loop. When, as well, both budgets of m_max_probes are 3 or more (they are set by
-       tdefl_init only), tdefl_find_match is told so by long_budget and skips its test of the budget. Otherwise the
-       body runs as before, with the compressor's own flags. Same tests' outcomes, same choices, same symbols. */
+       tdefl_init only), tdefl_find_match is told so by its parameter budget and skips its test of the budget. Otherwise the
+       body runs as before, with the compressor's own flags. Same tests' outcomes, same choices, same symbols.
+       Task miniz-0059: greedy parsing with none of those flags and both budgets 1 or 2 (level 1) has its own version
+       too: flags 0, greedy_parsing 1, the short search alone, and no match held. */
     static mz_bool tdefl_compress_normal(tdefl_compressor *d)
     {
         if ((!d->m_greedy_parsing) && (!(d->m_flags & (TDEFL_RLE_MATCHES | TDEFL_FORCE_ALL_RAW_BLOCKS | TDEFL_FILTER_MATCHES))) &&
             (d->m_max_probes[0] > 2) && (d->m_max_probes[1] > 2))
-            return tdefl_compress_normal_body(d, 0, 0, 1);
-        return tdefl_compress_normal_body(d, d->m_flags, d->m_greedy_parsing, 0);
+            return tdefl_compress_normal_body(d, 0, 0, TDEFL_BUDGET_LONG, 0);
+        if ((d->m_greedy_parsing) && (!(d->m_flags & (TDEFL_RLE_MATCHES | TDEFL_FORCE_ALL_RAW_BLOCKS | TDEFL_FILTER_MATCHES))) &&
+            (d->m_max_probes[0] - 1U <= 1U) && (d->m_max_probes[1] - 1U <= 1U))
+            return tdefl_compress_normal_body(d, 0, 1, TDEFL_BUDGET_SHORT, 1);
+        return tdefl_compress_normal_body(d, d->m_flags, d->m_greedy_parsing, TDEFL_BUDGET_ANY, 0);
     }
 
     static tdefl_status tdefl_flush_output_buffer(tdefl_compressor *d)
