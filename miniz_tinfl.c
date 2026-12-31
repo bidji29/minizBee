@@ -297,6 +297,8 @@ extern "C"
         tinfl_bit_buf_t bit_buf;
         const mz_uint8 *pIn_buf_cur = pIn_buf_next, *const pIn_buf_end = pIn_buf_next + *pIn_buf_size;
         mz_uint8 *pOut_buf_cur = pOut_buf_next, *const pOut_buf_end = pOut_buf_next ? pOut_buf_next + *pOut_buf_size : NULL;
+        /* While pOut_buf_cur is below it, the fast loop has the room it needs in both buffers (see there). */
+        const mz_uint8 *pOut_fast_end = pOut_buf_next;
         size_t out_buf_size_mask = (decomp_flags & TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF) ? (size_t)-1 : ((pOut_buf_next - pOut_buf_start) + *pOut_buf_size) - 1, dist_from_out_buf_start;
 
         /* Ensure the output buffer's size is a power of 2, unless the output buffer is large enough to hold the entire output file (in which case it doesn't matter). */
@@ -515,6 +517,7 @@ extern "C"
                         TINFL_MEMCPY(r->m_code_size_1, r->m_len_codes + r->m_table_sizes[0], r->m_table_sizes[1]);
                     }
                 }
+                pOut_fast_end = pOut_buf_cur; /* the block's header read input and wrote nothing */
                 for (;;)
                 {
                     mz_uint8 *pSrc;
@@ -522,7 +525,14 @@ extern "C"
                     size_t room; /* bytes from the higher of destination and source to the end of the buffer */
                     for (;;)
                     {
-                        if (((pIn_buf_end - pIn_buf_cur) < TINFL_FAST_IN_BYTES) || ((pOut_buf_end - pOut_buf_cur) < 2))
+                        /* The room left in both buffers is looked at once per run of symbols, not once per turn: the run
+                           ends at pOut_fast_end. In a block, n bytes of output take at most 16 * n bits of input (a
+                           literal has 15 at most; a match 48 at most, for 3 bytes at least; a match of length 0, which
+                           only an invalid stream holds, ends the run below), and the bit buffer holds less than 8 bytes
+                           read ahead: at most 2 * n + 7 bytes are read. So a turn that starts n bytes further on, with
+                           n < (input left - TINFL_FAST_IN_BYTES - 5) / 2 and n < output left - 1, still has
+                           TINFL_FAST_IN_BYTES bytes to read and 2 to write. */
+                        if ((pOut_buf_cur >= pOut_fast_end) && (((pIn_buf_end - pIn_buf_cur) < TINFL_FAST_IN_BYTES) || ((pOut_buf_end - pOut_buf_cur) < 2)))
                         {
                             mz_uint code_len;
                             TINFL_HUFF_DECODE_LEN(23, counter, code_len, r->m_look_up[0], r->m_tree_0);
@@ -544,6 +554,12 @@ extern "C"
                         {
                             int sym2;
                             mz_uint code_len;
+                            if (pOut_buf_cur >= pOut_fast_end)
+                            {
+                                const ptrdiff_t in_run = ((pIn_buf_end - pIn_buf_cur) - (TINFL_FAST_IN_BYTES + 5)) / 2;
+                                const ptrdiff_t out_run = (pOut_buf_end - pOut_buf_cur) - 1;
+                                pOut_fast_end = pOut_buf_cur + MZ_MAX(MZ_MIN(in_run, out_run), 0);
+                            }
 #if TINFL_USE_64BIT_BITBUF
                             if (num_bits < 30)
                             {
@@ -801,6 +817,12 @@ extern "C"
                         continue; /* counter: as above, assigned before it is read again */
                     }
 #endif /* MINIZ_LITTLE_ENDIAN */
+                    if (counter == 0)
+                    {
+                        /* Length symbols 286 and 287: input read, nothing written. The run of the fast loop ends. */
+                        pOut_fast_end = pOut_buf_cur;
+                        continue;
+                    }
                     while (counter > 2)
                     {
                         pOut_buf_cur[0] = pSrc[0];
