@@ -1975,28 +1975,50 @@ candidat_court:
             }
             else if ((src_buf_left >= num_bytes_to_process) && ((dst_pos - (TDEFL_MAX_MATCH_LEN - 1)) <= ((TDEFL_LZ_DICT_SIZE - (TDEFL_MAX_MATCH_LEN - 1)) - num_bytes_to_process)))
             {
+                /* Task miniz-0060: the bytes are copied into the window apart from the insertion, by words that never
+                   write past the run (the byte after it is the oldest one a match may still reach), and the
+                   insertion only hashes and links: the 0 to 3 bytes over a multiple of 4 first, by nested
+                   tests (a switch, one jump through a table, was slower at level 6), then 4 positions per turn. m_hash is reached through a pointer of its own and h
+                   is as wide as an address, so that no position computes an offset from d or widens its hash. Same
+                   positions, in the same order. */
                 mz_uint8 *pDst = d->m_dict + dst_pos;
                 mz_uint16 *pNext = d->m_next + (dst_pos - 2);
-                size_t i = num_bytes_to_process & 1;
-#define TDEFL_INSERT_BYTE(k)                                                   \
+                mz_uint16 *const pHash = d->m_hash;
+                size_t h = hash, n = num_bytes_to_process, i = n & 3;
+#define TDEFL_INSERT_POS(k)                                                    \
     do                                                                         \
     {                                                                          \
-        mz_uint8 c = pSrc[k];                                                  \
-        pDst[k] = c;                                                           \
-        hash = ((hash << TDEFL_LZ_HASH_SHIFT) ^ c) & (TDEFL_LZ_HASH_SIZE - 1); \
-        pNext[k] = d->m_hash[hash];                                            \
-        d->m_hash[hash] = (mz_uint16)(ins_pos + (k));                          \
+        h = ((h << TDEFL_LZ_HASH_SHIFT) ^ pSrc[k]) & (TDEFL_LZ_HASH_SIZE - 1); \
+        pNext[k] = pHash[h];                                                   \
+        pHash[h] = (mz_uint16)(ins_pos + (k));                                 \
     } MZ_MACRO_END
                 src_buf_left -= num_bytes_to_process;
                 lookahead_size = TDEFL_MAX_MATCH_LEN;
                 if (i)
-                    TDEFL_INSERT_BYTE(0);
-                for (; i < num_bytes_to_process; i += 2)
                 {
-                    TDEFL_INSERT_BYTE(i);
-                    TDEFL_INSERT_BYTE(i + 1);
+                    pDst[0] = pSrc[0];
+                    TDEFL_INSERT_POS(0);
+                    if (i > 1)
+                    {
+                        pDst[1] = pSrc[1];
+                        TDEFL_INSERT_POS(1);
+                        if (i > 2)
+                        {
+                            pDst[2] = pSrc[2];
+                            TDEFL_INSERT_POS(2);
+                        }
+                    }
                 }
-#undef TDEFL_INSERT_BYTE
+                for (; i < n; i += 4)
+                {
+                    memcpy(pDst + i, pSrc + i, 4);
+                    TDEFL_INSERT_POS(i);
+                    TDEFL_INSERT_POS(i + 1);
+                    TDEFL_INSERT_POS(i + 2);
+                    TDEFL_INSERT_POS(i + 3);
+                }
+                hash = (mz_uint)h;
+#undef TDEFL_INSERT_POS
                 if (num_bytes_to_process)
                     pSrc += num_bytes_to_process;
                 dict_size = MZ_MIN(TDEFL_LZ_DICT_SIZE - TDEFL_MAX_MATCH_LEN, dict_size);
